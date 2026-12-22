@@ -20,8 +20,10 @@ from .base import CollectContext
 
 SOURCE = "OpenDART"
 CORP_CODE_URL = "https://opendart.fss.or.kr/api/corpCode.xml"
-FIN_STATEMENT_URL = "https://opendart.fss.or.kr/api/financialStatement.json"
+FIN_STATEMENT_URL = "https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json"
 DISCLOSURE_LIST_URL = "https://opendart.fss.or.kr/api/list.json"
+# 연결재무제표(CFS) 우선, 없으면(013) 개별재무제표(OFS)로 폴백
+FS_DIVS = ("CFS", "OFS")
 
 REPORT_CODES = {
     "11011": "사업보고서",
@@ -59,7 +61,7 @@ def parse_corp_code_zip(raw: bytes) -> dict[str, dict[str, str]]:
 
 
 def flatten_financial_rows(payload: dict[str, Any]) -> list[dict[str, str]]:
-    """financialStatement 응답의 list 를 CSV 로 저장하기 좋은 평탄한 행으로 변환."""
+    """fnlttSinglAcntAll 응답의 list 를 CSV 로 저장하기 좋은 평탄한 행으로 변환."""
     rows = payload.get("list") or []
     out: list[dict[str, str]] = []
     for r in rows:
@@ -116,9 +118,9 @@ def _to_float(text: Any) -> float | None:
 def extract_dart_highlights(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """재무제표 평탄화 행에서 주요 계정(매출·영업이익·순이익·자산·부채·자본)을 뽑는다."""
     wanted = {
-        "revenue": ("매출액", "수익(매출액)", "영업수익"),
+        "revenue": ("매출액", "수익(매출액)", "영업수익", "매출"),
         "operating_income": ("영업이익", "영업이익(손실)"),
-        "net_income": ("당기순이익", "당기순이익(손실)", "분기순이익", "반기순이익"),
+        "net_income": ("당기순이익", "당기순이익(손실)", "분기순이익", "분기순이익(손실)", "반기순이익", "반기순이익(손실)"),
         "total_assets": ("자산총계",),
         "total_liabilities": ("부채총계",),
         "total_equity": ("자본총계",),
@@ -202,22 +204,29 @@ def collect_kr_dart(
     def _get_financials(periods: list[tuple[int, str]]) -> tuple[dict[str, Any] | None, tuple[int, str] | None, str]:
         last_err = ""
         for year, code in periods:
-            params = {
-                "crtfc_key": key,
-                "corp_code": corp_code,
-                "bsns_year": str(year),
-                "reprt_code": code,
-            }
-            try:
-                data = fetch_json(FIN_STATEMENT_URL, params=params, timeout=timeout)
-            except Exception as exc:
-                last_err = redact_secrets(str(exc))
-                continue
-            status = str(data.get("status", ""))
-            rows = data.get("list") or []
-            if status == "000" and rows:
-                return data, (year, code), ""
-            last_err = f"OpenDART status={status} {data.get('message', '')}".strip()
+            for fs_div in FS_DIVS:
+                params = {
+                    "crtfc_key": key,
+                    "corp_code": corp_code,
+                    "bsns_year": str(year),
+                    "reprt_code": code,
+                    "fs_div": fs_div,
+                }
+                try:
+                    data = fetch_json(FIN_STATEMENT_URL, params=params, timeout=timeout)
+                except Exception as exc:
+                    last_err = redact_secrets(str(exc))
+                    continue
+                status = str(data.get("status", ""))
+                rows = data.get("list") or []
+                if status == "000" and rows:
+                    return data, (year, code), ""
+                last_err = f"OpenDART status={status} {data.get('message', '')}".strip()
+                if status == "013" or (status == "000" and not rows):
+                    # 해당 fs_div 에 데이터 없음 → 다음 fs_div(OFS) 폴백 (OFS 도 없으면 다음 기간)
+                    continue
+                # 인증·요청 제한 등 다른 오류는 같은 기간의 다른 fs_div 도 무의미 → 다음 기간으로
+                break
         return None, None, last_err or "재무제표 데이터 없음"
 
     year = ctx.now.year
@@ -230,7 +239,10 @@ def collect_kr_dart(
         hl = extract_dart_highlights(rows)
         if hl:
             ctx.facts["financial_highlights"] = hl
+        fs_div_used = str(rows[0].get("fs_div", "") or "")
         ctx.facts.setdefault("dart", {})["annual_year"] = hit[0]
+        if fs_div_used:
+            ctx.facts["dart"]["annual_fs_div"] = fs_div_used
         items.append(
             ItemResult(
                 "dart_financials_annual",
@@ -239,7 +251,7 @@ def collect_kr_dart(
                 OK,
                 records=len(rows),
                 files=[ctx.rel(saved_json), "kr/dart_financials_annual.csv"],
-                detail=f"{hit[0]}년 {REPORT_CODES.get(hit[1], hit[1])} · {len(rows)}행",
+                detail=f"{hit[0]}년 {REPORT_CODES.get(hit[1], hit[1])} · {len(rows)}행" + (f" · {fs_div_used}" if fs_div_used else ""),
             )
         )
     else:
@@ -262,7 +274,10 @@ def collect_kr_dart(
             hl_q = extract_dart_highlights(rows_q)
             if hl_q:
                 ctx.facts["financial_highlights"] = hl_q
+        fs_div_used_q = str(rows_q[0].get("fs_div", "") or "")
         ctx.facts.setdefault("dart", {})["quarterly_period"] = f"{hit_q[0]} {REPORT_CODES.get(hit_q[1], hit_q[1])}"
+        if fs_div_used_q:
+            ctx.facts["dart"]["quarterly_fs_div"] = fs_div_used_q
         items.append(
             ItemResult(
                 "dart_financials_quarterly",
@@ -271,7 +286,7 @@ def collect_kr_dart(
                 OK,
                 records=len(rows_q),
                 files=[ctx.rel(saved_json), "kr/dart_financials_quarterly.csv"],
-                detail=f"{hit_q[0]}년 {REPORT_CODES.get(hit_q[1], hit_q[1])} · {len(rows_q)}행",
+                detail=f"{hit_q[0]}년 {REPORT_CODES.get(hit_q[1], hit_q[1])} · {len(rows_q)}행" + (f" · {fs_div_used_q}" if fs_div_used_q else ""),
             )
         )
     else:
