@@ -95,14 +95,14 @@ def _corp_code_zip_bytes() -> bytes:
     return buf.getvalue()
 
 
-def _dart_row(fs_div: str, sj_div: str, account_nm: str, amount: str) -> dict:
+def _dart_row(sj_div: str, account_nm: str, amount: str) -> dict:
+    # 실제 fnlttSinglAcntAll 응답 행에는 fs_div 필드가 없다 (요청한 구분을 코드가 채워 넣는다).
     return {
         "rcept_no": "20260310000001",
         "reprt_code": "11011",
         "bsns_year": "2025",
         "sj_div": sj_div,
         "sj_nm": "손익계산서" if sj_div == "IS" else "재무상태표",
-        "fs_div": fs_div,
         "account_id": "ifrs_Revenue",
         "account_nm": account_nm,
         "thstrm_nm": "제54기",
@@ -228,8 +228,8 @@ def test_collect_kr_dart_prefers_cfs(tmp_path):
                 "status": "000",
                 "message": "정상",
                 "list": [
-                    _dart_row("CFS", "IS", "매출액", "300,870,903"),
-                    _dart_row("CFS", "IS", "영업이익", "43,601,000"),
+                    _dart_row("IS", "매출액", "300,870,903"),
+                    _dart_row("IS", "영업이익", "43,601,000"),
                 ],
             }
         raise AssertionError("CFS 가 성공하면 OFS 를 호출하면 안 됩니다")
@@ -242,6 +242,9 @@ def test_collect_kr_dart_prefers_cfs(tmp_path):
     assert fin_calls and all(c["fs_div"] == "CFS" for c in fin_calls)
     assert fin_calls[0]["bsns_year"] == "2025" and fin_calls[0]["reprt_code"] == "11011"
     assert fin_calls[0]["corp_code"] == "00126380" and fin_calls[0]["crtfc_key"] == "DARTKEY"
+    annual_csv = (ctx.bundle_dir / "kr/dart_financials_annual.csv").read_text(encoding="utf-8-sig")
+    assert ",CFS," in annual_csv
+    assert ctx.facts["dart"]["annual_fs_div"] == "CFS"
 
 
 def test_collect_kr_dart_falls_back_to_ofs_on_013(tmp_path):
@@ -276,9 +279,9 @@ def test_collect_kr_dart_falls_back_to_ofs_on_013(tmp_path):
             "status": "000",
             "message": "정상",
             "list": [
-                _dart_row("OFS", "IS", "매출액", "300,870,903"),
-                _dart_row("OFS", "IS", "영업이익", "43,601,000"),
-                _dart_row("OFS", "BS", "자산총계", "500,000,000"),
+                _dart_row("IS", "매출액", "300,870,903"),
+                _dart_row("IS", "영업이익", "43,601,000"),
+                _dart_row("BS", "자산총계", "500,000,000"),
             ],
         }
 
@@ -292,7 +295,8 @@ def test_collect_kr_dart_falls_back_to_ofs_on_013(tmp_path):
     # 기간별로 CFS 먼저 → 013 → OFS 폴백 순서
     assert fin_calls[0]["fs_div"] == "CFS" and fin_calls[1]["fs_div"] == "OFS"
     assert fin_calls[0]["bsns_year"] == "2025" and fin_calls[0]["reprt_code"] == "11011"
-    assert (ctx.bundle_dir / "kr/dart_financials_annual.csv").exists()
+    annual_csv = (ctx.bundle_dir / "kr/dart_financials_annual.csv").read_text(encoding="utf-8-sig")
+    assert "fs_div" in annual_csv and ",OFS," in annual_csv
     hl = {h["key"]: h for h in ctx.facts["financial_highlights"]}
     assert hl["revenue"]["value"] == 300870903
     assert hl["operating_income"]["value"] == 43601000
