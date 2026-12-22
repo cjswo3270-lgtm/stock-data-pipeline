@@ -2,7 +2,7 @@
 yfinance>=0.2.50
 pandas>=2.2
 requests>=2.31
-FinanceDataReader>=0.9.100
+finance-datareader>=0.9.100
 pykrx>=1.0.45
 google-api-python-client>=2.100
 google-auth>=2.30
