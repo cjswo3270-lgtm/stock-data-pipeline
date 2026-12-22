@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# 파이프라인 실행 산출물 (저장소에 커밋하지 않음)
+work/
+dist/
+*.zip
+
+# 로컬 환경/비밀값
+.env
+.env.*
+secrets/
+*.pem
+*.key
+
+# OS
+.DS_Store
+Thumbs.db
