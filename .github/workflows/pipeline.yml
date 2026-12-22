@@ -1,0 +1,148 @@
+name: 📈 Stock Data Pipeline
+
+# 수동 실행 전용 (cron 없음)
+on:
+  workflow_dispatch:
+    inputs:
+      tickers:
+        description: >-
+          종목 티커 (쉼표 구분). 한 번에 미국 2~3개 또는 한국 2~3개 단위로 나눠 실행하세요.
+          예: AAPL,MSFT,NVDA 또는 005930,000660,042700
+        required: true
+        type: string
+      sector:
+        description: "Google Drive 섹터 폴더"
+        required: true
+        default: 반도체
+        type: choice
+        options:
+          - 반도체
+          - 전력·신재생
+          - 방산
+          - 바이오
+          - 우라늄
+      market:
+        description: "시장 구분 (auto: 6자리 숫자/.KS/.KQ → 한국, 그 외 미국)"
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - US
+          - KR
+      build_wiki:
+        description: "클로드용 정적 WIKI 페이지 생성 (index.json + 종목별 md/html)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# 한 번에 1런씩 순차 실행 (진행 중인 런은 취소하지 않음)
+concurrency:
+  group: stock-data-pipeline
+  cancel-in-progress: false
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run pipeline (collect → validate → ZIP → summary)
+        env:
+          INPUT_TICKERS: ${{ inputs.tickers }}
+          INPUT_SECTOR: ${{ inputs.sector }}
+          INPUT_MARKET: ${{ inputs.market }}
+          SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          TRADE_API_KEY: ${{ secrets.TRADE_API_KEY }}
+          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+        run: |
+          python -m src.main \
+            --tickers "$INPUT_TICKERS" \
+            --sector "$INPUT_SECTOR" \
+            --market "$INPUT_MARKET" \
+            --work-dir work \
+            --dist-dir dist
+
+      - name: Upload ZIP artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-data-zips-${{ github.run_number }}
+          path: |
+            dist/zips/*.zip
+            dist/summary.json
+            dist/summary.md
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Check Google Drive secrets
+        id: gdrive_check
+        env:
+          GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GDRIVE_ROOT_FOLDER_ID }}
+          GDRIVE_OAUTH_TOKEN_JSON: ${{ secrets.GDRIVE_OAUTH_TOKEN_JSON }}
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [ -n "$GDRIVE_ROOT_FOLDER_ID" ] && { [ -n "$GDRIVE_OAUTH_TOKEN_JSON" ] || [ -n "$GDRIVE_SERVICE_ACCOUNT_JSON" ]; }; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Google Drive 시크릿 확인됨 → 업로드 단계를 실행합니다."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Google Drive 인증 시크릿이 없어 업로드 단계를 건너뜁니다. (Artifacts 는 정상 저장됨)"
+            {
+              echo ""
+              echo "## ☁️ Google Drive 업로드"
+              echo ""
+              echo "- ⏭️ Google Drive 인증 시크릿이 설정되지 않아 업로드를 건너뛰었습니다. (Artifacts 는 정상 저장됨)"
+              echo "- 업로드하려면 저장소 Secrets 에 \`GDRIVE_ROOT_FOLDER_ID\` 와 \`GDRIVE_OAUTH_TOKEN_JSON\`(또는 \`GDRIVE_SERVICE_ACCOUNT_JSON\`)을 등록하세요. README 참고."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload ZIPs to Google Drive (only if secrets configured)
+        if: steps.gdrive_check.outputs.enabled == 'true'
+        env:
+          INPUT_SECTOR: ${{ inputs.sector }}
+          GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GDRIVE_ROOT_FOLDER_ID }}
+          GDRIVE_OAUTH_TOKEN_JSON: ${{ secrets.GDRIVE_OAUTH_TOKEN_JSON }}
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          python -m src.drive_sync \
+            --zips-dir dist/zips \
+            --sector "$INPUT_SECTOR" \
+            --summary dist/summary.json
+
+      - name: Build static WIKI (optional)
+        if: ${{ inputs.build_wiki == true || inputs.build_wiki == 'true' }}
+        env:
+          INPUT_SECTOR: ${{ inputs.sector }}
+        run: |
+          python -m src.wiki_builder \
+            --work-dir work \
+            --out-dir dist/wiki \
+            --sector "$INPUT_SECTOR" \
+            --summary dist/summary.json
+
+      - name: Upload WIKI artifact (optional)
+        if: ${{ inputs.build_wiki == true || inputs.build_wiki == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-wiki-site-${{ github.run_number }}
+          path: dist/wiki
+          if-no-files-found: warn
+          retention-days: 30
