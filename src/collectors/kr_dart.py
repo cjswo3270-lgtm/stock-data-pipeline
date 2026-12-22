@@ -220,6 +220,10 @@ def collect_kr_dart(
                 status = str(data.get("status", ""))
                 rows = data.get("list") or []
                 if status == "000" and rows:
+                    # fnlttSinglAcntAll 응답 행에는 fs_div 가 없으므로, 요청에 쓴 구분(CFS/OFS)을 채워 넣는다.
+                    for row in rows:
+                        if isinstance(row, dict) and not row.get("fs_div"):
+                            row["fs_div"] = fs_div
                     return data, (year, code), ""
                 last_err = f"OpenDART status={status} {data.get('message', '')}".strip()
                 if status == "013" or (status == "000" and not rows):
